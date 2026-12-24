@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Squirrel Detection</title>
+    <style>
+        :root {
+            --bg: #1a1a1a;
+            --panel: #2b2b2b;
+            --accent: #1f6aa5;
+            --accent-hover: #144870;
+            --text: #dce4ee;
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: Arial, sans-serif; }
+        body {
+            background-color: var(--bg);
+            color: var(--text);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        header {
+            width: 100%;
+            max-width: 960px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            margin-bottom: 16px;
+        }
+        h1 { font-size: 1.4rem; }
+        button {
+            background-color: var(--accent);
+            color: white;
+            border: none;
+            padding: 10px 20px;
+            border-radius: 6px;
+            font-size: 1rem;
+            font-weight: bold;
+            cursor: pointer;
+        }
+        button:hover { background-color: var(--accent-hover); }
+        .video-container {
+            width: 100%;
+            max-width: 960px;
+            background: #000;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 6px 20px rgba(0,0,0,0.5);
+        }
+        .video-container img {
+            width: 100%;
+            height: auto;
+            display: block;
+            image-rendering: auto;
+        }
+        .setup-drawer {
+            display: none;
+            width: 100%;
+            max-width: 960px;
+            margin-top: 16px;
+            gap: 16px;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+        }
+        .setup-drawer.open { display: grid; }
+        .card {
+            background-color: var(--panel);
+            padding: 20px;
+            border-radius: 8px;
+        }
+        .card h2 { font-size: 1.1rem; margin-bottom: 14px; }
+        .targets-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 10px;
+            margin-bottom: 16px;
+        }
+        label { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+        input[type="range"] { width: 100%; margin: 12px 0 16px; }
+        .status { margin-top: 10px; font-size: 0.9rem; color: #5adbb5; min-height: 1.2em; }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>Squirrel Detection Live Feed</h1>
+        <button onclick="toggleSetup()">Setup</button>
+    </header>
+
+    <div class="video-container">
+        <img src="/video_feed" alt="Live Camera Feed">
+    </div>
+
+    <div id="setupDrawer" class="setup-drawer">
+        <div class="card">
+            <h2>Config</h2>
+            <div>Sensitivity: <span id="sensLabel">{{ sensitivity }}</span></div>
+            <input type="range" id="sensSlider" min="0" max="100" value="{{ sensitivity }}"
+                   oninput="document.getElementById('sensLabel').innerText = this.value">
+            <button onclick="saveConfig()">Save</button>
+            <div id="configStatus" class="status"></div>
+        </div>
+
+        <div class="card">
+            <h2>Target Selection</h2>
+            <div class="targets-grid">
+                {% for target, checked in targets.items() %}
+                <label>
+                    <input type="checkbox" class="target-cb" value="{{ target }}" {% if checked %}checked{% endif %}>
+                    {{ target.capitalize() }}
+                </label>
+                {% endfor %}
+            </div>
+            <button onclick="saveTargets()">Save</button>
+            <div id="targetStatus" class="status"></div>
+        </div>
+    </div>
+
+    <script>
+        function toggleSetup() {
+            document.getElementById('setupDrawer').classList.toggle('open');
+        }
+
+        async function saveConfig() {
+            const sensitivity = parseInt(document.getElementById('sensSlider').value, 10);
+            const res = await fetch('/api/config', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ sensitivity })
+            });
+            const data = await res.json();
+            document.getElementById('configStatus').innerText = data.message;
+        }
+
+        async function saveTargets() {
+            const targets = {};
+            document.querySelectorAll('.target-cb').forEach(cb => {
+                targets[cb.value] = cb.checked;
+            });
+            const res = await fetch('/api/targets', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({ targets })
+            });
+            const data = await res.json();
+            document.getElementById('targetStatus').innerText = data.message;
+        }
+    </script>
+</body>
+</html>
