@@ -1,62 +1,46 @@
 import csv
-import cv2
-import customtkinter as ctk
-from PIL import Image
-from pathlib import Path
-import os
-from picamera2 import Picamera2
-import object_detection
 import time
-import hw_servo
+import threading
+import signal
+import sys
+from pathlib import Path
+
+import cv2
+from flask import Flask, Response, render_template, request, jsonify
+from picamera2 import Picamera2
 import gpiozero
 
-os.environ["DISPLAY"] = ":0"
-CONFIG_PATH = Path(__file__).with_name("config.csv")
-TARGETS_PATH = Path(__file__).with_name("targets.csv")
+import object_detection
+import hw_servo
 
-ctk.set_appearance_mode("Dark")
-ctk.set_default_color_theme("blue")
+BASE_DIR = Path(__file__).resolve().parent
+CONFIG_PATH = BASE_DIR / "config.csv"
+TARGETS_PATH = BASE_DIR / "targets.csv"
 
-class RobotUI(ctk.CTk):
+# Look for webpage.html directly in the same folder as main.py
+app = Flask(__name__, template_folder=str(BASE_DIR))
+
+
+class HeadlessRobotController:
     def __init__(self):
-        super().__init__()
-        self.title("Squirrel Detection")
         self.object_detector = object_detection.ObjectDetector()
-        
-        # FIXED: Use Channel 2 for GPIO 18 and Channel 3 for GPIO 19 on Pi 5
+
         self.pan_servo = hw_servo.Servo(channel=1)
         self.tilt_servo = hw_servo.Servo(channel=0)
         self.trigger_pin = gpiozero.OutputDevice(17)
-        
-        self.attributes('-fullscreen', True)
-        self.bind("<Escape>", self.quit_app)
 
         self.picam2 = Picamera2()
-        self.picam2.configure(self.picam2.create_preview_configuration(main={"size": (640, 480)}))
-        self.screen_width = self.winfo_screenwidth()
-        self.screen_height = self.winfo_screenheight()
-        self.picam2.start()
-        
-        self.last_detection_time = 0
-        self.cached_frame = None
-        self.trigger = {"Engaged": False, "start_time": 0}
-    
-        self.video_label = ctk.CTkLabel(self, text="")
-        self.video_label.pack(fill="both", expand=True)
-
-        self.setup_btn = ctk.CTkButton(
-            self, text="Setup", command=self.open_setup_window, 
-            width=120, height=40, font=("Arial", 16, "bold")
+        # Capture in BGR byte order for accurate OpenCV colors & JPEG encoding
+        self.picam2.configure(
+            self.picam2.create_preview_configuration(
+                main={"size": (640, 480), "format": "RGB888"}
+            )
         )
-        self.setup_btn.place(relx=1.0, rely=0.0, anchor="ne", x=-20, y=20)
+        self.picam2.start()
 
-        self.setup_window = None
-        self.config_window = None
-        self.target_window = None
-
-        self.target_options = ["squirrle", "People", "Dog", "Cat", "Bird", "Cow", "Bear", "Mouse"]
-        self.target_vars = {target: ctk.BooleanVar(value=True) for target in self.target_options}
-
+        self.target_options = [
+            "squirrle", "People", "Dog", "Cat", "Bird", "Cow", "Bear", "Mouse"
+        ]
         self.class_id_map = {
             "squirrle": 80,
             "People": 0,
@@ -64,12 +48,52 @@ class RobotUI(ctk.CTk):
             "Cat": 19,
             "Bird": 14,
             "Cow": 19,
-            "Bear" : 21,
-            "Mouse": 64
+            "Bear": 21,
+            "Mouse": 64,
         }
-        
-        self.object_detector.targets = [self.class_id_map[t] for t in self.target_options]
-        self.update_video_feed()
+
+        self.target_states = {t: True for t in self.target_options}
+        self.sensitivity = 50
+        self._load_saved_settings()
+
+        self.trigger = {"Engaged": False, "start_time": 0.0}
+        self.frame_lock = threading.Lock()
+        self.latest_jpeg = None
+        self.running = True
+
+        self.worker_thread = threading.Thread(target=self._detection_loop, daemon=True)
+        self.worker_thread.start()
+
+    def _load_saved_settings(self):
+        if TARGETS_PATH.exists():
+            try:
+                with TARGETS_PATH.open("r", newline="", encoding="utf-8") as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        t = row.get("target")
+                        if t in self.target_states:
+                            self.target_states[t] = row.get("selected", "True") == "True"
+            except Exception as e:
+                print(f"Could not read targets.csv: {e}")
+
+        self._apply_detector_targets()
+
+        if CONFIG_PATH.exists():
+            try:
+                with CONFIG_PATH.open("r", newline="", encoding="utf-8") as f:
+                    for row in csv.reader(f):
+                        if len(row) > 1 and row[0].strip().lower() == "sensitivity":
+                            self.sensitivity = int(float(row[1]))
+                            break
+            except Exception as e:
+                print(f"Could not read config.csv: {e}")
+
+    def _apply_detector_targets(self):
+        self.object_detector.targets = [
+            self.class_id_map[t]
+            for t, enabled in self.target_states.items()
+            if enabled
+        ]
 
     def engage_trigger(self):
         self.trigger["Engaged"] = True
@@ -79,133 +103,66 @@ class RobotUI(ctk.CTk):
     def disengage_trigger(self):
         self.trigger["Engaged"] = False
         self.trigger_pin.off()
-        
-    def update_video_feed(self):
-        frame = self.picam2.capture_array()
-        if frame is not None:
-            frame = cv2.resize(frame, (320, 240))
-            current_time = time.time()
-            
-            if current_time - self.last_detection_time >= 0:
-                self.last_detection_time = current_time
-                self.cached_frame, best_center, confidence = self.object_detector.process_frame(frame)
-                
+
+    def _detection_loop(self):
+        while self.running:
+            loop_start = time.time()
+            frame = self.picam2.capture_array()
+
+            if frame is not None:
+                small_frame = cv2.resize(frame, (320, 240))
+                processed_frame, best_center, confidence = self.object_detector.process_frame(small_frame)
+
                 if best_center is not None and confidence > 0.72:
                     target_x, target_y = best_center
                     error_x = target_x - 160
                     error_y = target_y - 120
-                    
-                    # Proportional movement
+
                     self.pan_servo.move(-1 * error_x * 0.5)
                     self.tilt_servo.move(-1 * error_y * 0.5)
 
                     if abs(error_x) < 10 and abs(error_y) < 10:
-                        # Target is centered: kill PWM signals to freeze servos perfectly still
                         self.pan_servo.relax()
                         self.tilt_servo.relax()
-                        
+
                         if not self.trigger["Engaged"]:
                             self.engage_trigger()
 
-            if self.trigger["Engaged"] and (current_time - self.trigger["start_time"] >= 2.0):
-                self.disengage_trigger()
+                if self.trigger["Engaged"] and (time.time() - self.trigger["start_time"] >= 2.0):
+                    self.disengage_trigger()
 
-            display_frame = self.cached_frame if self.cached_frame is not None else frame
-            image = Image.fromarray(display_frame)
-            ctk_image = ctk.CTkImage(light_image=image, dark_image=image, size=(self.screen_width, self.screen_height))
-            self.video_label.configure(image=ctk_image)
+                display_frame = processed_frame if processed_frame is not None else small_frame
+                ok, buffer = cv2.imencode(".jpg", display_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                if ok:
+                    with self.frame_lock:
+                        self.latest_jpeg = buffer.tobytes()
 
-        self.after(30, self.update_video_feed)
+            elapsed = time.time() - loop_start
+            if elapsed < 0.03:
+                time.sleep(0.03 - elapsed)
 
-    def open_setup_window(self):
-        if self.setup_window is None or not self.setup_window.winfo_exists():
-            self.setup_window = ctk.CTkToplevel(self)
-            self.setup_window.title("Setup")
-            w, h = 350, 200
-            x, y = (self.winfo_screenwidth() - w) // 2, (self.winfo_screenheight() - h) // 2
-            self.setup_window.geometry(f"{w}x{h}+{x}+{y}")
-            self.setup_window.attributes('-topmost', True) 
-            
-            ctk.CTkButton(self.setup_window, text="Config", command=self.open_config_window, font=("Arial", 14), height=40).pack(pady=(35, 15), padx=40, fill="x")
-            ctk.CTkButton(self.setup_window, text="Target Selection", command=self.open_target_window, font=("Arial", 14), height=40).pack(pady=10, padx=40, fill="x")
-            self.setup_window.lift()
-            self.setup_window.focus_force()
-        else:
-            self.setup_window.lift()
-            self.setup_window.focus()
+    def get_jpeg_frame(self):
+        with self.frame_lock:
+            return self.latest_jpeg
 
-    def open_target_window(self):
-        if self.target_window is None or not self.target_window.winfo_exists():
-            self.target_window = ctk.CTkToplevel(self)
-            self.target_window.title("Target Selection")
-            w, h = 300, 450
-            x, y = (self.winfo_screenwidth() - w) // 2, (self.winfo_screenheight() - h) // 2
-            self.target_window.geometry(f"{w}x{h}+{x}+{y}")
-            self.target_window.attributes('-topmost', True)
+    def save_targets(self, new_targets: dict):
+        for target in self.target_options:
+            if target in new_targets:
+                self.target_states[target] = bool(new_targets[target])
 
-            ctk.CTkLabel(self.target_window, text="Select Targets:", font=("Arial", 16, "bold")).pack(pady=(15, 10))
-
-            for target in self.target_options:
-                ctk.CTkCheckBox(self.target_window, text=target.capitalize(), variable=self.target_vars[target]).pack(pady=8, padx=60, anchor="w")
-
-            ctk.CTkButton(self.target_window, text="Save", command=self.save_targets, height=32).pack(pady=(15, 6))
-            self.target_status_label = ctk.CTkLabel(self.target_window, text="")
-            self.target_status_label.pack(pady=(0, 8))
-
-            self.target_window.lift()
-            self.target_window.focus_force()
-        else:
-            self.target_window.lift()
-            self.target_window.focus()
-
-    def save_targets(self):
-        selected_class_ids = []
-        with TARGETS_PATH.open("w", newline="", encoding="utf-8") as config_file:
-            writer = csv.writer(config_file)
+        with TARGETS_PATH.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
             writer.writerow(["target", "selected"])
-            
-            for target, var in self.target_vars.items():
-                is_selected = var.get()
+            for target, is_selected in self.target_states.items():
                 writer.writerow([target, str(is_selected)])
-                if is_selected:
-                    selected_class_ids.append(self.class_id_map[target])
 
-        self.object_detector.targets = selected_class_ids
-        self.target_status_label.configure(text="Targets saved to targets.csv!")
+        self._apply_detector_targets()
 
-    def open_config_window(self):
-        if self.config_window is None or not self.config_window.winfo_exists():
-            self.config_window = ctk.CTkToplevel(self)
-            self.config_window.title("Config")
-            w, h = 360, 220
-            x, y = (self.winfo_screenwidth() - w) // 2, (self.winfo_screenheight() - h) // 2
-            self.config_window.geometry(f"{w}x{h}+{x}+{y}")
-            self.config_window.attributes('-topmost', True)
-
-            self.sensitivity_value_label = ctk.CTkLabel(self.config_window, text="Sensitivity: 50")
-            self.sensitivity_value_label.pack(pady=(24, 8))
-            self.sensitivity_slider = ctk.CTkSlider(self.config_window, from_=0, to=100, number_of_steps=100, command=self.update_sensitivity_value)
-            self.sensitivity_slider.set(50)
-            self.sensitivity_slider.pack(fill="x", padx=30, pady=(0, 12))
-
-            ctk.CTkButton(self.config_window, text="Save", command=self.save_sensitivity, height=32).pack(pady=(0, 6))
-            self.config_status_label = ctk.CTkLabel(self.config_window, text="")
-            self.config_status_label.pack(pady=(0, 8))
-
-            self.config_window.lift()
-            self.config_window.focus_force()
-        else:
-            self.config_window.lift()
-            self.config_window.focus()
-
-    def update_sensitivity_value(self, value):
-        self.sensitivity_value_label.configure(text=f"Sensitivity: {int(float(value))}")
-
-    def save_sensitivity(self):
-        sensitivity = int(round(self.sensitivity_slider.get()))
+    def save_sensitivity(self, sensitivity: int):
+        self.sensitivity = max(0, min(100, int(sensitivity)))
         try:
-            with CONFIG_PATH.open("r", newline="", encoding="utf-8") as config_file:
-                rows = list(csv.reader(config_file))
+            with CONFIG_PATH.open("r", newline="", encoding="utf-8") as f:
+                rows = list(csv.reader(f))
         except FileNotFoundError:
             rows = []
 
@@ -216,25 +173,85 @@ class RobotUI(ctk.CTk):
                 break
 
         if sensitivity_row is None:
-            rows.append(["sensitivity", str(sensitivity)])
+            rows.append(["sensitivity", str(self.sensitivity)])
         else:
             if len(sensitivity_row) > 1:
-                sensitivity_row[1] = str(sensitivity)
+                sensitivity_row[1] = str(self.sensitivity)
             else:
-                sensitivity_row.append(str(sensitivity))
+                sensitivity_row.append(str(self.sensitivity))
 
-        with CONFIG_PATH.open("w", newline="", encoding="utf-8") as config_file:
-            csv.writer(config_file).writerows(rows)
+        with CONFIG_PATH.open("w", newline="", encoding="utf-8") as f:
+            csv.writer(f).writerows(rows)
 
-        self.config_status_label.configure(text=f"Saved sensitivity: {sensitivity}")
-
-    def quit_app(self, event=None):
+    def stop(self):
+        self.running = False
+        if self.worker_thread.is_alive():
+            self.worker_thread.join(timeout=1.5)
+        self.disengage_trigger()
+        self.pan_servo.relax()
+        self.tilt_servo.relax()
         try:
             self.picam2.stop()
         except Exception:
             pass
-        self.destroy()
+
+
+robot: HeadlessRobotController = None
+
+
+def generate_mjpeg():
+    while True:
+        frame_bytes = robot.get_jpeg_frame() if robot else None
+        if frame_bytes is not None:
+            yield (
+                b"--frame\r\n"
+                b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
+            )
+        time.sleep(0.03)
+
+
+@app.route("/")
+def index():
+    return render_template(
+        "webpage.html",
+        targets=robot.target_states,
+        sensitivity=robot.sensitivity,
+    )
+
+
+@app.route("/video_feed")
+def video_feed():
+    return Response(
+        generate_mjpeg(),
+        mimetype="multipart/x-mixed-replace; boundary=frame",
+    )
+
+
+@app.route("/api/targets", methods=["POST"])
+def update_targets():
+    data = request.get_json(silent=True) or {}
+    robot.save_targets(data.get("targets", {}))
+    return jsonify({"status": "ok", "message": "Targets saved to targets.csv!"})
+
+
+@app.route("/api/config", methods=["POST"])
+def update_config():
+    data = request.get_json(silent=True) or {}
+    sensitivity = int(data.get("sensitivity", 50))
+    robot.save_sensitivity(sensitivity)
+    return jsonify({"status": "ok", "message": f"Saved sensitivity: {robot.sensitivity}"})
+
+
+def handle_shutdown(signum, frame):
+    print("\nShutting down robot and web server...")
+    if robot is not None:
+        robot.stop()
+    sys.exit(0)
+
 
 if __name__ == "__main__":
-    app = RobotUI()
-    app.mainloop()
+    signal.signal(signal.SIGINT, handle_shutdown)
+    signal.signal(signal.SIGTERM, handle_shutdown)
+
+    robot = HeadlessRobotController()
+    app.run(host="0.0.0.0", port=5000, threaded=True, use_reloader=False)
