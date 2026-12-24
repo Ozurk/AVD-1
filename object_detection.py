@@ -6,7 +6,7 @@ class ObjectDetector():
         if targets is None:
             targets = []
             
-        # Load the YOLO model once during initializations
+        # Load the YOLO model once during initialization
         self.model = YOLO(model_path)
         print(f"Loaded YOLO model from {model_path}")
         self.targets = targets  # List of target class IDs to detect
@@ -16,14 +16,14 @@ class ObjectDetector():
         """
         Accepts an image frame (NumPy array), runs YOLO object detection,
         draws bounding boxes and labels on the frame, and returns it
-        along with the (x, y) center coordinate of the highest confidence detection.
+        along with the (x, y) center coordinate and confidence of the top detection.
         """
         if frame is None:
-            return frame, None
+            return frame, None, -1.0
 
         # Skip inference completely if no targets are selected
         if not self.targets:
-            return frame, None
+            return frame, None, -1.0
 
         # Run inference on the input frame, filtering by selected class IDs
         results = self.model(frame, classes=self.targets, verbose=False)
@@ -39,25 +39,20 @@ class ObjectDetector():
                 class_id = int(box.cls[0])
                 label = f"{self.model.names[class_id]} {confidence:.2f}"
 
-                # Calculate center coordinates
                 center_x = (x1 + x2) // 2
                 center_y = (y1 + y2) // 2
 
-                # Check if this is the highest confidence detection so far
                 if confidence > best_confidence:
                     best_confidence = confidence
                     best_center = (center_x, center_y)
 
-                # Draw bounding box (Green)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                cv2.circle(frame, (center_x, center_y), 5, (255, 0, 0), -1)  # Center
+                cv2.circle(frame, (center_x, center_y), 5, (255, 0, 0), -1)
 
-                # Get label text dimensions
                 (text_width, text_height), baseline = cv2.getTextSize(
                     label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1
                 )
                 
-                # Draw filled background rectangle for text readability
                 cv2.rectangle(
                     frame,
                     (x1, y1 - text_height - 5),
@@ -67,7 +62,6 @@ class ObjectDetector():
                 )
                 print(f"Detected {label} at [{x1}, {y1}, {x2}, {y2}] with confidence {confidence:.2f}")
 
-                # Draw text over background
                 cv2.putText(
                     frame,
                     label,
