@@ -118,8 +118,8 @@ class HeadlessRobotController:
                     error_x = target_x - 160
                     error_y = target_y - 120
 
-                    self.pan_servo.move(1 * error_x * 0.5)
-                    self.tilt_servo.move(1 * error_y * 0.5)
+                    self.pan_servo.move(1 * error_x * 0.1)
+                    self.tilt_servo.move(1 * error_y * 0.1)
 
                     if abs(error_x) < 10 and abs(error_y) < 10:
                         self.pan_servo.relax()
