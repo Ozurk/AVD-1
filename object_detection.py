@@ -60,7 +60,7 @@ class ObjectDetector():
                     (0, 255, 0),
                     -1,
                 )
-                print(f"Detected {label} at [{x1}, {y1}, {x2}, {y2}] with confidence {confidence:.2f}")
+                # print(f"Detected {label} at [{x1}, {y1}, {x2}, {y2}] with confidence {confidence:.2f}")
 
                 cv2.putText(
                     frame,
