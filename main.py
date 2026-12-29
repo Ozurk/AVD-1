@@ -33,7 +33,7 @@ class HeadlessRobotController:
         # Capture in BGR byte order for accurate OpenCV colors & JPEG encoding
         self.picam2.configure(
             self.picam2.create_preview_configuration(
-                main={"size": (640, 480), "format": "BGR888"}
+                main={"size": (640, 480), "format": "RGB888"}
             )
         )
         self.picam2.start()
@@ -110,7 +110,7 @@ class HeadlessRobotController:
             frame = self.picam2.capture_array()
 
             if frame is not None:
-                small_frame = cv2.resize(frame, (320, 240))
+                small_frame = cv2.cvtColor(small_frame, cv2.COLOR_RGB2BGR)
                 processed_frame, best_center, confidence = self.object_detector.process_frame(small_frame)
 
                 if best_center is not None and confidence > 0.72:
