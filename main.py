@@ -33,7 +33,7 @@ class HeadlessRobotController:
         # Capture in BGR byte order for accurate OpenCV colors & JPEG encoding
         self.picam2.configure(
             self.picam2.create_preview_configuration(
-                main={"size": (640, 480), "format": "RGB888"}
+                main={"size": (640, 480), "format": "GBR888"}
             )
         )
         self.picam2.start()
